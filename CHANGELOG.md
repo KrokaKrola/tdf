@@ -1,3 +1,18 @@
+# Unreleased (fork)
+
+- Added continuous scrolling (`s` to switch between it and paged mode)
+- Pages are now re-rendered when zooming instead of being stretched
+- Added a table of contents (`t`)
+- Added locking of the horizontal position (`x`)
+- The place, zoom and mode are now saved for each document
+- `j`/`k` now always go to the start of a page, and `J`/`K` scroll across pages
+- `h`/`l` now pan if the page is wider than the screen
+- Added repeat counts, `ctrl+d/u/f/b/e/y`, `ctrl+o`/`ctrl+i`, and `=`/`+`/`-`
+- Fixed input being lost while waiting for the terminal to respond
+- Fixed pages being rendered at the wrong size after changing the font size
+- Limited prerendering when zoomed in to use less memory
+- Builds with stable rust
+
 # Unreleased
 
 - Added windows support! (thank you to [@jarjk](https://github.com/jarjk) for helping out!)

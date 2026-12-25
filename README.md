@@ -6,6 +6,46 @@ Designed to be performant, very responsive, and work well with even very large P
 
 ![What it looks like](./example_scrt.png)
 
+## About this fork
+
+This is a personal fork of [itsjunetime/tdf](https://github.com/itsjunetime/tdf) which reworks navigation. The changes were written with the help of AI, which upstream doesn't accept, so please don't send them there.
+
+What's different:
+- Continuous scrolling through the whole document, with a switch back to paged mode
+- Pages are re-rendered when zooming, so text stays sharp instead of being stretched (extremely high zoom levels are still slightly blurry)
+- Table of contents, with filtering
+- The horizontal position can be locked
+- The place, zoom and mode are remembered for each document, in `$XDG_STATE_HOME/tdf` (`~/.local/state/tdf` by default). They're tied to the file's path, so moving the file forgets them
+- Repeat counts (`5j`), half/full screen scrolling, and going back after a jump
+- Key presses are no longer lost while images are being sent to the terminal
+- Less memory used when zoomed in
+
+Zooming and continuous scrolling need a terminal which supports the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/).
+
+### Keys
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, down / up | Start of the next / previous page |
+| wheel, trackpad, `J` / `K` | Scroll |
+| `ctrl+d` / `ctrl+u` | Scroll half a screen |
+| `ctrl+f` / `ctrl+b`, space | Scroll a whole screen |
+| `ctrl+e` / `ctrl+y` | Scroll a single line |
+| `gg` / `G` | Start / end (of the page if paged and zoomed in) |
+| `42G`, `42g`, `g42` + enter | Go to page 42 |
+| `t` | Table of contents (`j` / `k` to move, `/` to filter, enter to go) |
+| `ctrl+o` / `ctrl+i` | Back / forward through jumps |
+| `s` | Switch between continuous scrolling and pages |
+| `z` | Switch between whole page and zoomed in |
+| `o` / `O`, `+` / `-`, ctrl+wheel | Zoom in / out |
+| `=` | Fit page to the width of the screen |
+| `x` | Lock the horizontal position |
+| `h` / `l`, left / right | Pan if the page is too wide, otherwise flip pages |
+| `H` / `L`, `0` / `$` | Pan by a lot, pan to the left / right edge |
+| `/`, `n` / `N` | Search, next / previous page with results |
+| `i`, `r`, `f` | Invert colors, rotate, fullscreen |
+| `?`, `q`, `ctrl+z` | Help, quit, suspend |
+
 ## Features:
 - Asynchronous Rendering
 - Searching
@@ -16,7 +56,7 @@ Designed to be performant, very responsive, and work well with even very large P
 ## Installation
 
 1. Get the rust toolchain from [rustup.rs](https://rustup.rs)
-2. Run `cargo install --git https://github.com/itsjunetime/tdf.git`
+2. Run `cargo install --git https://github.com/KrokaKrola/tdf.git --branch scroll-view`
 
 If you want to use this with `epub`s or `cbz`s, add `--features epub` or `--features cbz` to the command line (or `--features cbz,epub` for both)
 
