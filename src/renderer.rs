@@ -7,6 +7,7 @@ use mupdf::{
 
 use crate::{
 	PrerenderLimit,
+	outline::Heading,
 	skip::InterleavedAroundWithMax,
 	view::{PageSize, Screen, Zoom}
 };
@@ -41,13 +42,15 @@ pub enum RenderNotif {
 pub enum RenderError {
 	Notify(notify::Error),
 	Doc(mupdf::error::Error),
-	Converting(String)
+	Converting(String),
+	Outline(String)
 }
 
 pub enum RenderInfo {
 	Pages(Vec<PageSize>),
 	Page(PageInfo),
 	SearchResults { page_num: usize, num_results: usize },
+	Outline(Vec<Heading>),
 	Reloaded
 }
 

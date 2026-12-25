@@ -12,6 +12,7 @@ pub enum PrerenderLimit {
 pub mod converter;
 pub mod input;
 pub mod kitty;
+pub mod outline;
 pub mod renderer;
 pub mod skip;
 pub mod state;

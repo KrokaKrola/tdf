@@ -42,6 +42,7 @@ use tdf::{
 		DisplayErr, DisplayErrSource, KittyDisplay, display_kitty_images, do_shms_work, run_action
 	},
 	input::InputStream,
+	outline,
 	renderer::{
 		self, InitialView, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif
 	},
@@ -94,6 +95,10 @@ fn main() -> Result<(), WrappedErr> {
 async fn inner_main() -> Result<(), WrappedErr> {
 	let hook = std::panic::take_hook();
 	std::panic::set_hook(Box::new(move |info| {
+		// It's fine for this one to fail, it's reported within the viewer
+		if std::thread::current().name() == Some(outline::LOADER_THREAD) {
+			return;
+		}
 		reset_term();
 		hook(info);
 	}));
@@ -209,6 +214,7 @@ async fn inner_main() -> Result<(), WrappedErr> {
 
 	let (render_tx, tui_rx) = flume::unbounded();
 	let watch_to_tui_tx = render_tx.clone();
+	let outline_tx = render_tx.clone();
 
 	let mut watcher = notify::recommended_watcher(on_notify_ev(
 		watch_to_tui_tx,
@@ -384,7 +390,8 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		&mut term,
 		main_area,
 		cell,
-		state_file
+		state_file,
+		|| outline::load_in_background(&path, outline_tx.clone())
 	)
 	.await
 	.map_err(|e| {
@@ -415,7 +422,8 @@ async fn enter_redraw_loop(
 	term: &mut Terminal<CrosstermBackend<Stdout>>,
 	mut main_area: tdf::tui::RenderLayout,
 	mut cell: Cell,
-	mut state_file: Option<StateFile>
+	mut state_file: Option<StateFile>,
+	load_outline: impl Fn()
 ) -> Result<(), Box<dyn Error>> {
 	let mut kitty_z_idx = i32::MIN;
 	let mut last_window_cell = window_cell();
@@ -464,6 +472,7 @@ async fn enter_redraw_loop(
 								to_renderer.send(RenderNotif::JumpToPage(tui.page()))?;
 								to_converter.send(ConverterMsg::GoToPage(tui.page()))?;
 							},
+							InputAction::LoadOutline => load_outline(),
 							InputAction::Search(term) => to_renderer.send(RenderNotif::Search(term))?,
 							InputAction::Invert => to_renderer.send(RenderNotif::Invert)?,
 							InputAction::Rotate => {
@@ -491,6 +500,7 @@ async fn enter_redraw_loop(
 							tui.got_num_results_on_page(info.page_num, info.result_rects.len());
 							to_converter.send(ConverterMsg::AddImg(info))?;
 						},
+						RenderInfo::Outline(headings) => tui.show_outline(headings),
 						RenderInfo::Reloaded => tui.set_msg(MessageSetting::Some(BottomMessage::Reloaded)),
 						RenderInfo::SearchResults { page_num, num_results } =>
 							tui.got_num_results_on_page(page_num, num_results),

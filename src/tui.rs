@@ -23,6 +23,7 @@ use ratatui_image::Image;
 use crate::{
 	converter::{ConvertedImage, MaybeTransferred},
 	kitty::{KittyDisplay, KittyReadyToDisplay},
+	outline::{Heading, MenuAction, OutlineMenu},
 	renderer::{RenderError, fill_default},
 	skip::Skip,
 	state::SavedView,
@@ -49,6 +50,7 @@ pub struct Tui {
 	rendered: Vec<RenderedInfo>,
 	page_constraints: PageConstraints,
 	showing_help_msg: bool,
+	outline_menu: Option<OutlineMenu>,
 	is_kitty: bool
 }
 
@@ -151,6 +153,7 @@ impl Tui {
 			rendered: vec![],
 			page_constraints: PageConstraints { max_wide, r_to_l },
 			showing_help_msg: false,
+			outline_menu: None,
 			is_kitty
 		}
 	}
@@ -281,6 +284,11 @@ impl Tui {
 	) -> KittyDisplay<'s> {
 		if self.showing_help_msg {
 			self.render_help_msg(frame);
+			return KittyDisplay::ClearImages;
+		}
+
+		if let Some(menu) = &self.outline_menu {
+			menu.render(frame);
 			return KittyDisplay::ClearImages;
 		}
 
@@ -739,7 +747,48 @@ impl Tui {
 		frame.render_widget(span, bottom_layout[0]);
 	}
 
+	pub fn show_outline(&mut self, headings: Vec<Heading>) {
+		if headings.is_empty() {
+			self.set_msg(MessageSetting::Some(BottomMessage::Error(
+				"This document has no table of contents".into()
+			)));
+			return;
+		}
+		let current = headings
+			.iter()
+			.rposition(|h| self.view.has_reached_heading(h.page, h.y))
+			.unwrap_or(0);
+		self.outline_menu = Some(OutlineMenu::new(headings, current));
+	}
+
+	fn handle_menu_event(menu: &mut OutlineMenu, ev: &Event) -> MenuAction {
+		match ev {
+			Event::Key(key) => return menu.handle_key(*key),
+			Event::Mouse(mouse) => match mouse.kind {
+				MouseEventKind::ScrollDown => menu.select_next(1),
+				MouseEventKind::ScrollUp => menu.select_prev(1),
+				_ => ()
+			},
+			_ => ()
+		}
+		MenuAction::Stay
+	}
+
 	pub fn handle_event(&mut self, ev: &Event) -> Option<InputAction> {
+		if let Some(menu) = &mut self.outline_menu {
+			let action = Self::handle_menu_event(menu, ev);
+			if matches!(action, MenuAction::Stay) {
+				return Some(InputAction::Redraw);
+			}
+			self.outline_menu = None;
+			self.force_redraw();
+			return match action {
+				MenuAction::GoTo { page, y } => self.jump(|view| view.go_to_heading(page, y)),
+				MenuAction::Stay | MenuAction::Close => None
+			}
+			.or(Some(InputAction::Redraw));
+		}
+
 		match ev {
 			Event::Key(key) => {
 				match key.code {
@@ -985,6 +1034,7 @@ impl Tui {
 				self.showing_help_msg = true;
 				Some(InputAction::Redraw)
 			}
+			't' => Some(InputAction::LoadOutline),
 			'q' => Some(InputAction::QuitApp),
 			_ => None
 		}
@@ -1032,6 +1082,7 @@ impl Tui {
 		self.set_msg(MessageSetting::Some(BottomMessage::Error(match err {
 			RenderError::Notify(e) => format!("Auto-reload failed: {e}"),
 			RenderError::Doc(e) => format!("Couldn't process document: {e}"),
+			RenderError::Outline(e) => format!("Couldn't read the table of contents: {e}"),
 			RenderError::Converting(e) => format!("Couldn't convert page after rendering: {e}")
 		})));
 	}
@@ -1179,6 +1230,7 @@ h, l, left, right      pan if the page is too wide, otherwise flip pages
 gg, G                  start/end (of the page if paged & zoomed in)
 g42 enter, 42g, 42G    go to page 42
 ctrl+o, ctrl+i         back/forward through jumps
+t                      table of contents (j/k to move, / to filter, enter to go)
 /, n, N                search, next/previous page with results
 i, r, f                invert colors, rotate, fullscreen
 ?, q, ctrl+z           this page, quit, suspend
@@ -1202,6 +1254,7 @@ pub enum InputAction {
 	Redraw,
 	JumpingToPage(usize),
 	LayoutChanged,
+	LoadOutline,
 	Search(String),
 	QuitApp,
 	Invert,

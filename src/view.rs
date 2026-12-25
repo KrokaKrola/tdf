@@ -131,7 +131,7 @@ pub struct Viewport {
 	zoom: Zoom,
 	last_width_factor: f32,
 	horizontal_lock: bool,
-	rotated: bool,
+	quarter_turns: u8,
 	screen: Screen,
 	pages: Vec<PageSize>
 }
@@ -151,7 +151,7 @@ impl Viewport {
 				1.0
 			},
 			horizontal_lock: false,
-			rotated: false,
+			quarter_turns: 0,
 			screen,
 			pages: Vec::new()
 		}
@@ -202,7 +202,11 @@ impl Viewport {
 		let Some(&size) = self.pages.get(page) else {
 			return self.screen.px();
 		};
-		let size = if self.rotated { size.rotated() } else { size };
+		let size = if self.quarter_turns % 2 == 1 {
+			size.rotated()
+		} else {
+			size
+		};
 		let scale = self.zoom.scale(size, self.screen);
 		(size.w * scale, size.h * scale)
 	}
@@ -384,6 +388,29 @@ impl Viewport {
 		self.clamp();
 	}
 
+	fn heading_row(&self, page: usize, y: f32) -> u32 {
+		// If the page is rotated, headings are no longer above their text
+		if self.quarter_turns == 0 {
+			(y * self.rows(page) as f32) as u32
+		} else {
+			0
+		}
+	}
+
+	/// Shows the heading which is at `y`, a fraction of the page's height, at the top of the screen
+	pub fn go_to_heading(&mut self, page: usize, y: f32) {
+		const MARGIN_ROWS: u32 = 1;
+		self.page = page.min(self.last_page());
+		self.row = self.heading_row(self.page, y).saturating_sub(MARGIN_ROWS);
+		self.clamp();
+	}
+
+	#[must_use]
+	pub fn has_reached_heading(&self, page: usize, y: f32) -> bool {
+		const NEAR_TOP_ROWS: u32 = 3;
+		(page, self.heading_row(page, y)) <= (self.page, self.row + NEAR_TOP_ROWS)
+	}
+
 	pub fn set_mode(&mut self, mode: Mode) {
 		self.mode = mode;
 		self.clamp();
@@ -437,7 +464,7 @@ impl Viewport {
 	}
 
 	pub fn rotate(&mut self) {
-		self.keeping_center(|view| view.rotated = !view.rotated);
+		self.keeping_center(|view| view.quarter_turns = (view.quarter_turns + 1) % 4);
 	}
 
 	fn keeping_center(&mut self, change: impl FnOnce(&mut Self)) {
@@ -701,6 +728,16 @@ mod tests {
 		});
 		other.go_to_place(place);
 		assert_eq!(other.offset(), (2, 100, 0));
+	}
+
+	#[test]
+	fn heading_is_reached_right_after_jumping_to_it() {
+		let mut v = view(Mode::Continuous, 5);
+		v.go_to_heading(2, 0.5);
+		assert_eq!(v.offset(), (2, 49, 0));
+		assert!(v.has_reached_heading(2, 0.5));
+		assert!(!v.has_reached_heading(2, 0.6));
+		assert!(v.has_reached_heading(1, 0.9));
 	}
 
 	#[test]
