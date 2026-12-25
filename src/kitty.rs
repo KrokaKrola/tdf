@@ -3,7 +3,6 @@ use std::{io::Write, num::NonZeroU32};
 
 use crossterm::{
 	cursor::MoveTo,
-	event::EventStream,
 	execute,
 	terminal::{disable_raw_mode, enable_raw_mode}
 };
@@ -20,7 +19,7 @@ use kittage::{
 use ratatui::layout::Position;
 use smallvec::SmallVec;
 
-use crate::converter::MaybeTransferred;
+use crate::{converter::MaybeTransferred, input::InputStream};
 
 pub struct KittyReadyToDisplay<'tui> {
 	pub img: &'tui mut MaybeTransferred,
@@ -64,8 +63,8 @@ impl<W: Write> Write for DbgWriter<W> {
 
 pub async fn run_action<'es>(
 	action: Action<'_, '_>,
-	ev_stream: &'es mut EventStream
-) -> Result<Option<ImageId>, TransmitError<<&'es mut EventStream as AsyncInputReader>::Error>> {
+	ev_stream: &'es mut InputStream
+) -> Result<Option<ImageId>, TransmitError<<&'es mut InputStream as AsyncInputReader>::Error>> {
 	let writer = DbgWriter {
 		w: std::io::stdout().lock(),
 		#[cfg(debug_assertions)]
@@ -77,7 +76,7 @@ pub async fn run_action<'es>(
 		.map(|(_, i)| i)
 }
 
-pub async fn do_shms_work(ev_stream: &mut EventStream) -> bool {
+pub async fn do_shms_work(ev_stream: &mut InputStream) -> bool {
 	let img = DynamicImage::new_rgb8(1, 1);
 	let pid = std::process::id();
 	let shm_name = format!("tdf_test_{pid}");
@@ -101,7 +100,7 @@ pub async fn do_shms_work(ev_stream: &mut EventStream) -> bool {
 	res.is_ok()
 }
 
-type ESTransErr<'es> = TransmitError<<&'es mut EventStream as AsyncInputReader>::Error>;
+type ESTransErr<'es> = TransmitError<<&'es mut InputStream as AsyncInputReader>::Error>;
 
 pub struct DisplayErr<'es> {
 	pub failed_pages: SmallVec<[usize; 2]>,
@@ -139,7 +138,7 @@ impl Display for DisplayErrSource<'_> {
 
 pub async fn display_kitty_images<'es>(
 	display: KittyDisplay<'_>,
-	ev_stream: &'es mut EventStream,
+	ev_stream: &'es mut InputStream,
 	last_z_index: &mut i32
 ) -> Result<(), DisplayErr<'es>> {
 	let images = match display {

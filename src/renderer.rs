@@ -4,21 +4,34 @@ use flume::{Receiver, SendError, Sender, TryRecvError};
 use mupdf::{
 	Colorspace, Document, Matrix, Page, Pixmap, Quad, TextPageFlags, text_page::SearchHitResponse
 };
-use ratatui::layout::Rect;
 
 use crate::{
-	FitOrFill, PrerenderLimit, ScaledResult, scale_img_for_area, skip::InterleavedAroundWithMax
+	PrerenderLimit,
+	skip::InterleavedAroundWithMax,
+	view::{PageSize, Screen, Zoom}
 };
 
 const KITTY_MAX_W_OR_H: f32 = 10_000.0;
 
+// Terminals tend to start dropping images past ~320MB, so a couple of the biggest pages we could
+// render must fit within that at 3 bytes per pixel.
+const MAX_PAGE_PIXELS: f32 = 50_000_000.0;
+
+const ZOOMED_PRERENDER_BYTES: f32 = 256_000_000.0;
+
+pub struct InitialView {
+	pub screen: Screen,
+	pub zoom: Zoom,
+	pub page: usize
+}
+
 #[derive(Debug)]
 pub enum RenderNotif {
-	Area(Rect),
+	Screen(Screen),
 	JumpToPage(usize),
 	PageNeedsReRender(usize),
 	Search(String),
-	SwitchFitOrFill(FitOrFill),
+	Zoom(Zoom),
 	Reload,
 	Invert,
 	Rotate
@@ -32,7 +45,7 @@ pub enum RenderError {
 }
 
 pub enum RenderInfo {
-	NumPages(usize),
+	Pages(Vec<PageSize>),
 	Page(PageInfo),
 	SearchResults { page_num: usize, num_results: usize },
 	Reloaded
@@ -56,6 +69,8 @@ pub struct PageInfo {
 #[derive(Clone)]
 pub struct ImageData {
 	pub pixels: Vec<u8>,
+	pub px_w: u32,
+	pub px_h: u32,
 	pub cell_w: u16,
 	pub cell_h: u16
 }
@@ -87,13 +102,12 @@ pub fn fill_default<T: Default>(vec: &mut Vec<T>, size: usize) {
 // We're allowing passing by value here because this is only called once, at the beginning of the
 // program, and the arguments that 'should' be passed by value (`receiver` and `size`) would
 // probably be more performant if accessed by-value instead of through a reference. Probably.
-#[expect(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+#[expect(clippy::needless_pass_by_value)]
 pub fn start_rendering(
 	path: &Path,
 	sender: Sender<Result<RenderInfo, RenderError>>,
 	receiver: Receiver<RenderNotif>,
-	col_h: u16,
-	col_w: u16,
+	initial: InitialView,
 	prerender: PrerenderLimit,
 	black: i32,
 	white: i32
@@ -102,14 +116,14 @@ pub fn start_rendering(
 	// set will still get highlighted in the reloaded doc
 	let mut search_term = None;
 
-	// And although the font size could theoretically change, we aren't accounting for that right
-	// now, so we just use the values passed in.
-
 	let mut stored_doc = None;
 	let mut invert = false;
 	let mut rotate = RotateDirection::Deg0;
-	let mut preserved_area = None;
-	let mut fit_or_fill = FitOrFill::Fit;
+	let InitialView {
+		mut screen,
+		mut zoom,
+		page: mut start_point
+	} = initial;
 
 	let mut need_rerender = VecDeque::new();
 
@@ -167,7 +181,10 @@ pub fn start_rendering(
 			}
 		};
 
-		sender.send(Ok(RenderInfo::NumPages(n_pages.get())))?;
+		start_point = start_point.min(n_pages.get() - 1);
+
+		let page_sizes = page_sizes(doc, n_pages);
+		sender.send(Ok(RenderInfo::Pages(page_sizes.clone())))?;
 
 		// We're using this vec to indicate which page numbers have already been rendered, to
 		// support people jumping to specific pages and having quick rendering results. We
@@ -176,27 +193,19 @@ pub fn start_rendering(
 		// then we can split at that page and render at both sides of it
 		let mut rendered = Vec::new();
 		fill_default::<PrevRender>(&mut rendered, n_pages.get());
-		let mut start_point = 0;
 
 		// This is kinda a weird way of doing this, but if we get a notification that the area
 		// changed, we want to start re-rending all of the pages, but we don't want to reload the
 		// document. If there was a mechanism to say 'start this for-loop over' then I would do
 		// that, but I don't think such a thing exists, so this is our attempt
 		'render_pages: loop {
-			// next, we gotta wait 'til we get told what the current starting area is so that we can
-			// set it to know what to render to
-			let area = preserved_area.unwrap_or_else(|| {
-				let new_area = loop {
-					if let RenderNotif::Area(r) = receiver.recv().unwrap() {
-						break r;
-					}
-				};
-				preserved_area = Some(new_area);
-				new_area
-			});
-
-			let area_w = f32::from(area.width) * f32::from(col_w);
-			let area_h = f32::from(area.height) * f32::from(col_h);
+			let prerender = match (&prerender, zoom) {
+				(PrerenderLimit::Limited(limit), _) => PrerenderLimit::Limited(*limit),
+				(PrerenderLimit::All, Zoom::FitPage) => PrerenderLimit::All,
+				(PrerenderLimit::All, Zoom::Width(_)) => PrerenderLimit::Limited(
+					zoomed_prerender_limit(page_sizes[start_point], zoom, screen)
+				)
+			};
 
 			// what we do with a notif is the same regardless of if we're in the middle of
 			// rendering the list of pages or we're all done
@@ -211,24 +220,26 @@ pub fn start_rendering(
 							}
 							continue 'render_pages;
 						}
-						RenderNotif::Area(new_area) => {
-							preserved_area = Some(new_area);
+						RenderNotif::Screen(new_screen) => {
+							screen = new_screen;
 							fill_default(&mut rendered, n_pages.get());
 							continue 'render_pages;
 						}
-						RenderNotif::SwitchFitOrFill(f_or_f) =>
-							if f_or_f != fit_or_fill {
-								fit_or_fill = f_or_f;
+						RenderNotif::Zoom(new_zoom) =>
+							if new_zoom != zoom {
+								zoom = new_zoom;
 								fill_default(&mut rendered, n_pages.get());
 								continue 'render_pages;
 							},
 						RenderNotif::JumpToPage(page) => {
-							start_point = page;
+							start_point = page.min(n_pages.get() - 1);
 							continue 'render_pages;
 						}
 						RenderNotif::PageNeedsReRender(page) => {
-							rendered[page].successful = false;
-							need_rerender.push_back(page);
+							if let Some(prev_render) = rendered.get_mut(page) {
+								prev_render.successful = false;
+								need_rerender.push_back(page);
+							}
 							continue 'render_pages;
 						}
 						RenderNotif::Search(term) => {
@@ -329,9 +340,9 @@ pub fn start_rendering(
 					invert,
 					black,
 					white,
-					fit_or_fill,
+					zoom,
 					rotate,
-					(area_w, area_h)
+					screen
 				) {
 					// If that fn returned Some, that means it needed to be re-rendered for some
 					// reason or another, so we're sending it here
@@ -353,8 +364,10 @@ pub fn start_rendering(
 						sender.send(Ok(RenderInfo::Page(PageInfo {
 							img_data: ImageData {
 								pixels,
-								cell_w: (ctx.surface_w / f32::from(col_w)) as u16,
-								cell_h: (ctx.surface_h / f32::from(col_h)) as u16
+								px_w: w,
+								px_h: h,
+								cell_w: (ctx.surface_w / f32::from(screen.cell.width)) as u16,
+								cell_h: (ctx.surface_h / f32::from(screen.cell.height)) as u16
 							},
 							page_num,
 							result_rects: ctx.result_rects
@@ -469,6 +482,35 @@ pub fn start_rendering(
 	}
 }
 
+fn page_sizes(doc: &Document, n_pages: NonZeroUsize) -> Vec<PageSize> {
+	const US_LETTER: PageSize = PageSize { w: 612.0, h: 792.0 };
+
+	(0..n_pages.get())
+		.map(|page_num| {
+			doc.load_page(page_num as i32)
+				.and_then(|page| page.bounds())
+				.ok()
+				.map(|bounds| PageSize {
+					w: bounds.x1 - bounds.x0,
+					h: bounds.y1 - bounds.y0
+				})
+				.filter(|size| size.w > 0.0 && size.h > 0.0)
+				// The actual error will be shown once we try to render this page
+				.unwrap_or(US_LETTER)
+		})
+		.collect()
+}
+
+fn zoomed_prerender_limit(page: PageSize, zoom: Zoom, screen: Screen) -> NonZeroUsize {
+	const MIN: usize = 3;
+	const MAX: usize = 20;
+
+	let scale = zoom.scale(page, screen);
+	let page_bytes = (page.w * scale * page.h * scale).min(MAX_PAGE_PIXELS) * 3.0;
+	NonZeroUsize::new(((ZOOMED_PRERENDER_BYTES / page_bytes) as usize).clamp(MIN, MAX))
+		.unwrap_or(NonZeroUsize::MIN)
+}
+
 struct RenderedContext {
 	pixmap: Pixmap,
 	surface_w: f32,
@@ -484,9 +526,9 @@ fn render_single_page_to_ctx(
 	invert: bool,
 	black: i32,
 	white: i32,
-	fit_or_fill: FitOrFill,
+	zoom: Zoom,
 	rotate: RotateDirection,
-	(area_w, area_h): (f32, f32)
+	screen: Screen
 ) -> Result<RenderedContext, mupdf::error::Error> {
 	let result_rects = match prev_render.num_search_found {
 		None => search_page(page, search_term, 0)?,
@@ -496,22 +538,23 @@ fn render_single_page_to_ctx(
 
 	// then, get the size of the page
 	let bounds = page.bounds()?;
-	let page_dim = match rotate {
-		RotateDirection::Deg0 | RotateDirection::Deg180 =>
-			(bounds.x1 - bounds.x0, bounds.y1 - bounds.y0),
-		RotateDirection::Deg90 | RotateDirection::Deg270 =>
-			(bounds.y1 - bounds.y0, bounds.x1 - bounds.x0),
+	let unrotated = PageSize {
+		w: bounds.x1 - bounds.x0,
+		h: bounds.y1 - bounds.y0
+	};
+	let page_size = match rotate {
+		RotateDirection::Deg0 | RotateDirection::Deg180 => unrotated,
+		RotateDirection::Deg90 | RotateDirection::Deg270 => unrotated.rotated()
 	};
 
-	let scaled = scale_img_for_area(page_dim, (area_w, area_h), fit_or_fill);
-	let ScaledResult {
-		width: mut surface_w,
-		height: mut surface_h,
-		mut scale_factor
-	} = scaled;
+	let mut scale_factor = zoom.scale(page_size, screen);
+	let mut surface_w = page_size.w * scale_factor;
+	let mut surface_h = page_size.h * scale_factor;
 
-	if surface_w > KITTY_MAX_W_OR_H || surface_h > KITTY_MAX_W_OR_H {
-		let descale = (surface_w / KITTY_MAX_W_OR_H).max(surface_h / KITTY_MAX_W_OR_H);
+	let descale = (surface_w / KITTY_MAX_W_OR_H)
+		.max(surface_h / KITTY_MAX_W_OR_H)
+		.max((surface_w * surface_h / MAX_PAGE_PIXELS).sqrt());
+	if descale > 1.0 {
 		surface_w /= descale;
 		surface_h /= descale;
 		scale_factor /= descale;

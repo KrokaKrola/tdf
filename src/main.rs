@@ -13,7 +13,7 @@ use std::{
 };
 
 use crossterm::{
-	event::EventStream,
+	event::Event as CrosstermEvent,
 	execute,
 	terminal::{
 		EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -23,7 +23,7 @@ use crossterm::{
 use debounce::EventDebouncer;
 use flexi_logger::FileSpec;
 use flume::{Sender, r#async::RecvStream};
-use futures_util::{FutureExt as _, stream::StreamExt as _};
+use futures_util::stream::StreamExt as _;
 use kittage::{
 	action::Action,
 	delete::{ClearOrDelete, DeleteConfig, WhichToDelete},
@@ -41,8 +41,13 @@ use tdf::{
 	kitty::{
 		DisplayErr, DisplayErrSource, KittyDisplay, display_kitty_images, do_shms_work, run_action
 	},
-	renderer::{self, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif},
-	tui::{BottomMessage, InputAction, MessageSetting, Tui}
+	input::InputStream,
+	renderer::{
+		self, InitialView, MUPDF_BLACK, MUPDF_WHITE, RenderError, RenderInfo, RenderNotif
+	},
+	state::StateFile,
+	tui::{BottomMessage, InputAction, MessageSetting, Tui},
+	view::{Cell, Screen}
 };
 
 // Dummy struct for easy errors in main
@@ -282,6 +287,32 @@ async fn inner_main() -> Result<(), WrappedErr> {
 			e => Err(WrappedErr(format!("Couldn't get the necessary information to set up images: {e}").into()))
 		})?;
 
+	let backend = CrosstermBackend::new(std::io::stdout());
+	let mut term = Terminal::new(backend).map_err(|e| {
+		WrappedErr(format!("Couldn't set up crossterm's terminal backend: {e}").into())
+	})?;
+	// term.skip_diff(true);
+
+	let is_kitty = picker.protocol_type() == ProtocolType::Kitty;
+	let cell = Cell::from(picker.font_size());
+	let main_area = Tui::main_layout(&term.get_frame(), flags.fullscreen);
+	let screen = Screen::new(main_area.page_area, cell);
+
+	let file_name = path.file_name().map_or_else(
+		|| "Unknown file".into(),
+		|n| n.to_string_lossy().to_string()
+	);
+	let state_file = StateFile::for_document(&path);
+	let saved_view = state_file.as_ref().and_then(StateFile::load);
+	let tui = Tui::new(
+		file_name,
+		flags.max_wide,
+		flags.r_to_l,
+		is_kitty,
+		screen,
+		saved_view
+	);
+
 	// then we want to spawn off the rendering task
 	// We need to use the thread::spawn API so that this exists in a thread not owned by tokio,
 	// since the methods we call in `start_rendering` will panic if called in an async context
@@ -290,46 +321,34 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		.and_then(NonZeroUsize::new)
 		.map_or(PrerenderLimit::All, PrerenderLimit::Limited);
 
+	let initial = InitialView {
+		screen,
+		zoom: tui.zoom(),
+		page: saved_view.map_or(0, |saved| saved.place.page)
+	};
 	let file_path = path.clone();
 	std::thread::spawn(move || {
 		renderer::start_rendering(
 			&file_path,
 			render_tx,
 			render_rx,
-			cell_height_px,
-			cell_width_px,
+			initial,
 			prerender,
 			black,
 			white
 		)
 	});
 
-	let font_size = picker.font_size();
-
-	let mut ev_stream = crossterm::event::EventStream::new();
+	let mut ev_stream = InputStream::default();
 
 	let (to_converter, from_main) = flume::unbounded();
 	let (to_main, from_converter) = flume::unbounded();
-
-	let is_kitty = picker.protocol_type() == ProtocolType::Kitty;
 
 	let shms_work = is_kitty && do_shms_work(&mut ev_stream).await;
 
 	tokio::spawn(run_conversion_loop(
 		to_main, from_main, picker, 20, shms_work
 	));
-
-	let file_name = path.file_name().map_or_else(
-		|| "Unknown file".into(),
-		|n| n.to_string_lossy().to_string()
-	);
-	let tui = Tui::new(file_name, flags.max_wide, flags.r_to_l, is_kitty);
-
-	let backend = CrosstermBackend::new(std::io::stdout());
-	let mut term = Terminal::new(backend).map_err(|e| {
-		WrappedErr(format!("Couldn't set up crossterm's terminal backend: {e}").into())
-	})?;
-	// term.skip_diff(true);
 
 	enable_raw_mode().map_err(|e| {
 		WrappedErr(
@@ -351,16 +370,6 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		})?;
 	}
 
-	let fullscreen = flags.fullscreen;
-	let main_area = Tui::main_layout(&term.get_frame(), fullscreen);
-	to_renderer
-		.send(RenderNotif::Area(main_area.page_area))
-		.map_err(|e| {
-			WrappedErr(
-				format!("Couldn't inform the rendering thread of the available area: {e}").into()
-			)
-		})?;
-
 	let tui_rx = tui_rx.into_stream();
 	let from_converter = from_converter.into_stream();
 
@@ -370,11 +379,12 @@ async fn inner_main() -> Result<(), WrappedErr> {
 		tui_rx,
 		to_converter,
 		from_converter,
-		fullscreen,
+		flags.fullscreen,
 		tui,
 		&mut term,
 		main_area,
-		font_size
+		cell,
+		state_file
 	)
 	.await
 	.map_err(|e| {
@@ -390,10 +400,12 @@ async fn inner_main() -> Result<(), WrappedErr> {
 	Ok(())
 }
 
+const SAVE_VIEW_EVERY: Duration = Duration::from_secs(2);
+
 // oh shut up clippy who cares
 #[expect(clippy::too_many_arguments)]
 async fn enter_redraw_loop(
-	mut ev_stream: EventStream,
+	mut ev_stream: InputStream,
 	to_renderer: Sender<RenderNotif>,
 	mut tui_rx: RecvStream<'_, Result<RenderInfo, RenderError>>,
 	to_converter: Sender<ConverterMsg>,
@@ -402,44 +414,78 @@ async fn enter_redraw_loop(
 	mut tui: Tui,
 	term: &mut Terminal<CrosstermBackend<Stdout>>,
 	mut main_area: tdf::tui::RenderLayout,
-	font_size: FontSize
+	mut cell: Cell,
+	mut state_file: Option<StateFile>
 ) -> Result<(), Box<dyn Error>> {
 	let mut kitty_z_idx = i32::MIN;
+	let mut last_window_cell = window_cell();
+	let mut saved_view = None;
+	let mut save_timer = tokio::time::interval(SAVE_VIEW_EVERY);
 
 	loop {
 		let mut needs_redraw = true;
-		let next_ev = ev_stream.next().fuse();
 		tokio::select! {
 			// First we check if we have any keystrokes
-			Some(ev) = next_ev => {
-				// If we can't get user input, just crash.
-				let ev = ev.expect("Couldn't get any user input");
+			Some(first_ev) = ev_stream.next() => {
+				needs_redraw = false;
+				// Handle everything that has piled up before redrawing, or else we'd lag behind when
+				// scrolling quickly
+				let mut next_ev = Some(first_ev);
+				while let Some(ev) = next_ev {
+					// If we can't get user input, just crash.
+					let ev = ev.expect("Couldn't get any user input");
 
-				match tui.handle_event(&ev) {
-					None => needs_redraw = false,
-					Some(action) => match action {
-						InputAction::Redraw => (),
-						InputAction::QuitApp => return Ok(()),
-						InputAction::JumpingToPage(page) => {
-							to_renderer.send(RenderNotif::JumpToPage(page))?;
-							to_converter.send(ConverterMsg::GoToPage(page))?;
-						},
-						InputAction::Search(term) => to_renderer.send(RenderNotif::Search(term))?,
-						InputAction::Invert => to_renderer.send(RenderNotif::Invert)?,
-						InputAction::Rotate => to_renderer.send(RenderNotif::Rotate)?,
-						InputAction::Fullscreen => fullscreen = !fullscreen,
-						InputAction::SwitchRenderZoom(f_or_f) => {
-							to_renderer.send(RenderNotif::SwitchFitOrFill(f_or_f)).unwrap();
+					if matches!(ev, CrosstermEvent::Resize(_, _)) {
+						term.autoresize()?;
+						let window_cell = window_cell();
+						if window_cell != last_window_cell {
+							// The font size was changed
+							cell = window_cell.unwrap_or(cell);
+							last_window_cell = window_cell;
 						}
 					}
+
+					if let Some(action) = tui.handle_event(&ev) {
+						needs_redraw = true;
+						match action {
+							InputAction::Redraw => (),
+							InputAction::QuitApp => {
+								if let (Some(file), Some(view)) = (&state_file, tui.view_to_save()) {
+									file.save(&view)?;
+								}
+								return Ok(());
+							}
+							InputAction::JumpingToPage(page) => {
+								to_renderer.send(RenderNotif::JumpToPage(page))?;
+								to_converter.send(ConverterMsg::GoToPage(page))?;
+							},
+							InputAction::LayoutChanged => {
+								to_renderer.send(RenderNotif::Zoom(tui.zoom()))?;
+								to_renderer.send(RenderNotif::JumpToPage(tui.page()))?;
+								to_converter.send(ConverterMsg::GoToPage(tui.page()))?;
+							},
+							InputAction::Search(term) => to_renderer.send(RenderNotif::Search(term))?,
+							InputAction::Invert => to_renderer.send(RenderNotif::Invert)?,
+							InputAction::Rotate => {
+								to_renderer.send(RenderNotif::Rotate)?;
+								to_renderer.send(RenderNotif::JumpToPage(tui.page()))?;
+								to_converter.send(ConverterMsg::GoToPage(tui.page()))?;
+							},
+							InputAction::Fullscreen => fullscreen = !fullscreen
+						}
+					}
+
+					next_ev = ev_stream.next_if_ready().await;
 				}
 			},
 			Some(renderer_msg) = tui_rx.next() => {
 				match renderer_msg {
 					Ok(render_info) => match render_info {
-						RenderInfo::NumPages(num) => {
-							tui.set_n_pages(num);
-							to_converter.send(ConverterMsg::NumPages(num))?;
+						RenderInfo::Pages(sizes) => {
+							let num_pages = sizes.len();
+							tui.set_pages(sizes);
+							to_converter.send(ConverterMsg::NumPages(num_pages))?;
+							to_converter.send(ConverterMsg::GoToPage(tui.page()))?;
 						},
 						RenderInfo::Page(info) => {
 							tui.got_num_results_on_page(info.page_num, info.result_rects.len());
@@ -454,28 +500,42 @@ async fn enter_redraw_loop(
 			}
 			Some(img_res) = from_converter.next() => {
 				match img_res {
-					Ok(ConvertedPage { page, num, num_results }) => {
-						tui.page_ready(page, num, num_results);
-						if num == tui.page {
-							needs_redraw = true;
-						}
-					},
+					Ok(ConvertedPage { page, num, num_results }) =>
+						tui.page_ready(page, num, num_results),
 					Err(e) => tui.show_error(e),
 				}
 			},
+			// So that the place isn't lost even if we get killed, e.g. by closing the terminal
+			_ = save_timer.tick() => {
+				needs_redraw = false;
+				let view = tui.view_to_save();
+				if let (Some(file), Some(view)) = (&state_file, &view)
+					&& saved_view.as_ref() != Some(view)
+					&& let Err(e) = file.save(view)
+				{
+					tui.set_msg(MessageSetting::Some(BottomMessage::Error(format!(
+						"Couldn't save the current place in the document: {e}"
+					))));
+					state_file = None;
+					needs_redraw = true;
+				}
+				saved_view = view;
+			}
 		};
 
 		let new_area = Tui::main_layout(&term.get_frame(), fullscreen);
-		if new_area != main_area {
+		let new_screen = Screen::new(new_area.page_area, cell);
+		if new_area != main_area || new_screen != tui.screen() {
 			main_area = new_area;
-			to_renderer.send(RenderNotif::Area(main_area.page_area))?;
+			tui.set_screen(new_screen);
+			to_renderer.send(RenderNotif::Screen(new_screen))?;
 			needs_redraw = true;
 		}
 
 		if needs_redraw {
 			let mut to_display = KittyDisplay::NoChange;
 			term.draw(|f| {
-				to_display = tui.render(f, &main_area, font_size);
+				to_display = tui.render(f, &main_area);
 			})?;
 
 			let maybe_err =
@@ -513,6 +573,16 @@ async fn enter_redraw_loop(
 			execute!(stdout().lock(), EndSynchronizedUpdate)?;
 		}
 	}
+}
+
+/// The size of a cell according to the OS, if the terminal tells it
+fn window_cell() -> Option<Cell> {
+	let size = window_size().ok()?;
+	let cell = Cell {
+		width: size.width.checked_div(size.columns)?,
+		height: size.height.checked_div(size.rows)?
+	};
+	(cell.width > 0 && cell.height > 0).then_some(cell)
 }
 
 fn on_notify_ev(

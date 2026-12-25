@@ -1,16 +1,15 @@
 use std::{hint::black_box, path::Path};
 
-use crossterm::terminal::WindowSize;
 use flume::{Sender, r#async::RecvStream, unbounded};
 use futures_util::stream::StreamExt as _;
-use ratatui::layout::Rect;
 use ratatui_image::{
 	FontSize,
 	picker::{Picker, ProtocolType}
 };
 use tdf::{
 	converter::{ConvertedPage, ConverterMsg, run_conversion_loop},
-	renderer::{RenderError, RenderInfo, RenderNotif, fill_default, start_rendering}
+	renderer::{InitialView, RenderError, RenderInfo, RenderNotif, fill_default, start_rendering},
+	view::{Screen, Zoom}
 };
 
 pub fn handle_renderer_msg(
@@ -19,7 +18,8 @@ pub fn handle_renderer_msg(
 	to_converter_tx: &Sender<tdf::converter::ConverterMsg>
 ) {
 	match msg {
-		Ok(RenderInfo::NumPages(num)) => {
+		Ok(RenderInfo::Pages(sizes)) => {
+			let num = sizes.len();
 			fill_default(pages, num);
 			to_converter_tx.send(ConverterMsg::NumPages(num)).unwrap();
 		}
@@ -77,30 +77,22 @@ pub fn start_rendering_loop(
 
 	let (columns, rows) = (60, 180);
 
-	let size = WindowSize {
-		columns,
-		rows,
-		height: rows * FONT_SIZE.height,
-		width: columns * FONT_SIZE.width
+	let initial = InitialView {
+		screen: Screen {
+			cols: columns - 2,
+			rows: rows - 6,
+			cell: FONT_SIZE.into()
+		},
+		zoom: Zoom::FitPage,
+		page: 0
 	};
 
-	let main_area = Rect {
-		x: 0,
-		y: 0,
-		width: columns - 2,
-		height: rows - 6
-	};
-	to_render_tx.send(RenderNotif::Area(main_area)).unwrap();
-
-	let cell_height_px = size.height / size.rows;
-	let cell_width_px = size.width / size.columns;
 	std::thread::spawn(move || {
 		start_rendering(
 			&pathbuf,
 			to_main_tx,
 			from_main_rx,
-			cell_height_px,
-			cell_width_px,
+			initial,
 			tdf::PrerenderLimit::All,
 			black,
 			white

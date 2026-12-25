@@ -32,6 +32,8 @@ pub enum ConvertedImage {
 	Generic(Protocol),
 	Kitty {
 		img: MaybeTransferred,
+		px_w: u32,
+		px_h: u32,
 		cell_w: u16,
 		cell_h: u16
 	}
@@ -46,9 +48,7 @@ impl ConvertedImage {
 				(width, height)
 			}
 			Self::Kitty {
-				img: _,
-				cell_w,
-				cell_h
+				cell_w, cell_h, ..
 			} => (*cell_w, *cell_h)
 		}
 	}
@@ -166,6 +166,8 @@ pub async fn run_conversion_loop(
 
 				ConvertedImage::Kitty {
 					img: MaybeTransferred::NotYet(img),
+					px_w: page_info.img_data.px_w,
+					px_h: page_info.img_data.px_h,
 					cell_w: page_info.img_data.cell_w,
 					cell_h: page_info.img_data.cell_h
 				}
